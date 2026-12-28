@@ -22,8 +22,6 @@ pub const TARGET_ARC_RANGE: f32 = 280.0
 pub const TARGET_EDGE_MARGIN: f32 = 26.0
 pub const TARGET_SPAWN_DIST_MIN: f32 = 680.0
 pub const TARGET_SPAWN_DIST_SPAN: f32 = 280.0
-pub const TARGET_SPAWN_SIDE_MIN: f32 = 220.0
-pub const TARGET_SPAWN_SIDE_SPAN: f32 = 260.0
 pub const OBSTACLE_AHEAD: f32 = 1300.0
 pub const OBSTACLE_MIN_R: f32 = 22.0
 pub const OBSTACLE_MAX_R: f32 = 34.0
@@ -95,6 +93,9 @@ pub struct State {
     pub dragging: bool = false
     pub running: bool = false
     pub last_ns: u64 = 0u64
+    /// Non-zero host monotonic clock in ns. The web bridge sets this from JS
+    /// `performance.now()`; native hosts leave it zero and use `std.perf.now_ns()`.
+    pub host_now_ns: u64 = 0u64
     pub anchor: P = P { x: 0.0, y: 0.0 }
     pub edit_index: u64 = 0u64
     pub fingers: Vec<P> = []
@@ -659,29 +660,32 @@ pub fn end_drag(mut s: State) {
     s.edit_index = 0u64
 }
 
+/// A point on a ring around the racer at `angle` from the forward direction.
+pub fn ring_point(car_x: f32, car_y: f32, fx: f32, fy: f32, dist: f32, angle: f32) -> P {
+    let cs = std.f32.cos(angle)
+    let sn = std.f32.sin(angle)
+    pt(car_x + (fx * cs - fy * sn) * dist, car_y + (fy * cs + fx * sn) * dist)
+}
+
 pub fn spawn_target(mut s: State) {
     let f = seg_forward(s.waypoints, s.car_seg, s.car_t)
-    let rx = -f.y
-    let ry = f.x
     let tries: u64 = 0u64
     while tries < 8u64 {
         let dist = TARGET_SPAWN_DIST_MIN + next_unit(mut s) * TARGET_SPAWN_DIST_SPAN
-        let side = if next_unit(mut s) < 0.5 { -1.0 } else { 1.0 }
-        let lateral = side * (TARGET_SPAWN_SIDE_MIN + next_unit(mut s) * TARGET_SPAWN_SIDE_SPAN)
-        let tx = s.car_x + f.x * dist + rx * lateral
-        let ty = s.car_y + f.y * dist + ry * lateral
-        if !near_obstacle(s.obstacles, tx, ty, TARGET_R + 24.0) {
-            s.target_x = tx
-            s.target_y = ty
+        let angle = next_unit(mut s) * TAU
+        let p = ring_point(s.car_x, s.car_y, f.x, f.y, dist, angle)
+        if !near_obstacle(s.obstacles, p.x, p.y, TARGET_R + 24.0) {
+            s.target_x = p.x
+            s.target_y = p.y
             return
         }
         tries += 1u64
     }
     let dist = TARGET_SPAWN_DIST_MIN + next_unit(mut s) * TARGET_SPAWN_DIST_SPAN
-    let side = if next_unit(mut s) < 0.5 { -1.0 } else { 1.0 }
-    let lateral = side * (TARGET_SPAWN_SIDE_MIN + next_unit(mut s) * TARGET_SPAWN_SIDE_SPAN)
-    s.target_x = s.car_x + f.x * dist + rx * lateral
-    s.target_y = s.car_y + f.y * dist + ry * lateral
+    let angle = next_unit(mut s) * TAU
+    let p = ring_point(s.car_x, s.car_y, f.x, f.y, dist, angle)
+    s.target_x = p.x
+    s.target_y = p.y
 }
 
 pub fn spawn_obstacle_at(mut s: State, dist: f32) {
@@ -823,10 +827,14 @@ pub fn respond_cam(dragging: bool, car_x: f32, car_y: f32, vw: f32, vh: f32, cam
     }
 }
 
+pub fn now_ns(s: State) -> u64 {
+    if s.host_now_ns != 0u64 { s.host_now_ns } else { std.perf.now_ns() }
+}
+
 pub fn apply(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     match move msg {
         .Tick => {
-            let now = std.perf.now_ns()
+            let now = now_ns(s)
             let dt: f32 = if s.last_ns == 0u64 || now <= s.last_ns {
                 1.0 / 60.0
             } else {
@@ -839,7 +847,7 @@ pub fn apply(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Move { x, y, shift, opt } => {
             if !s.running {
                 s.running = true
-                s.last_ns = std.perf.now_ns()
+                s.last_ns = now_ns(s)
                 cmds.after(std.time.millis(16), .Tick)
             }
             if s.dragging {
@@ -850,7 +858,7 @@ pub fn apply(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Down { x, y } => {
             if !s.running {
                 s.running = true
-                s.last_ns = std.perf.now_ns()
+                s.last_ns = now_ns(s)
                 cmds.after(std.time.millis(16), .Tick)
             }
             if !s.dragging {
@@ -906,6 +914,26 @@ impl ui.App<Msg> for RacerApp {
     fn on(mut s: RacerApp, msg: Msg, mut cmds: ui.Cmds<Msg>) {
         apply(mut s.state, msg, mut cmds)
     }
+}
+
+/// Clamp the target ray to the screen edge and orient the arc outward from the racer.
+pub fn edge_marker(tx: f32, ty: f32, ax: f32, ay: f32, vw: f32, vh: f32) -> (f32, f32, f32) {
+    let tdx = tx - ax
+    let tdy = ty - ay
+    let kx = if tdx > 0.0 {
+        (vw - TARGET_EDGE_MARGIN - ax) / tdx
+    } else if tdx < 0.0 {
+        (TARGET_EDGE_MARGIN - ax) / tdx
+    } else { 1000000.0 }
+    let ky = if tdy > 0.0 {
+        (vh - TARGET_EDGE_MARGIN - ay) / tdy
+    } else if tdy < 0.0 {
+        (TARGET_EDGE_MARGIN - ay) / tdy
+    } else { 1000000.0 }
+    let t = std.f32.min(1.0, std.f32.min(kx, ky))
+    let mx = ax + tdx * t
+    let my = ay + tdy * t
+    (mx, my, std.f32.atan2(my - ay, mx - ax))
 }
 
 pub fn paint(s: State, view_w: f32, view_h: f32, mut c: ui.canvas.Ctx) {
@@ -974,21 +1002,7 @@ pub fn paint(s: State, view_w: f32, view_h: f32, mut c: ui.canvas.Ctx) {
     } else {
         let ax = view_w * 0.5
         let ay = view_h * CAR_SCREEN
-        let tdx = tp.x - ax
-        let tdy = tp.y - ay
-        let kx = if tdx > 0.0 {
-            (view_w - TARGET_EDGE_MARGIN - ax) / tdx
-        } else if tdx < 0.0 {
-            (TARGET_EDGE_MARGIN - ax) / tdx
-        } else { 1000000.0 }
-        let ky = if tdy > 0.0 {
-            (view_h - TARGET_EDGE_MARGIN - ay) / tdy
-        } else if tdy < 0.0 {
-            (TARGET_EDGE_MARGIN - ay) / tdy
-        } else { 1000000.0 }
-        let t = std.f32.min(1.0, std.f32.min(kx, ky))
-        let mx = ax + tdx * t
-        let my = ay + tdy * t
+        let (mx, my, out_dir) = edge_marker(tp.x, tp.y, ax, ay, view_w, view_h)
         let edge_dist = std.f32.hypot(tp.x - mx, tp.y - my)
         let full_at = TARGET_R + TARGET_EDGE_MARGIN
         let near = std.f32.clamp(1.0 - std.f32.max(0.0, edge_dist - full_at) / TARGET_ARC_RANGE, 0.0, 1.0)
@@ -1000,7 +1014,7 @@ pub fn paint(s: State, view_w: f32, view_h: f32, mut c: ui.canvas.Ctx) {
         let arc_st = ui.canvas.StrokeStyle {
             width: arc_w, ink: ui.Color.srgb(255u8, 214u8, 90u8, arc_a), caps: ui.CAP_ROUND,
         }
-        let a0 = -std.f32.PI * 0.5 - sweep * 0.5
+        let a0 = out_dir - sweep * 0.5
         c.arc(ui.canvas.Pt.new(mx, my), arc_r, a0, a0 + sweep, arc_st)
     }
 

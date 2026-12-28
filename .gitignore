@@ -13,3 +13,5 @@
 /android/racer.apk
 /android/racer.apk.idsig
 /android/debug.keystore
+
+/web/dist/

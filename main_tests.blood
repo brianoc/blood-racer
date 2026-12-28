@@ -244,13 +244,44 @@ test "the track keeps extending ahead and pruning behind off screen" {
     assert s.waypoints.len() < 45u64
 }
 
-test "the target spawns off screen and off to the side" {
+test "the target spawns far around the racer on every side" {
     let s = new_state()
     let dx = s.target_x - s.car_x
     let dy = s.target_y - s.car_y
     assert std.f32.hypot(dx, dy) > 680.0
-    assert std.f32.abs(dx) > 180.0
     assert s.obstacles.len() > 0u64
+    let ahead = false
+    let behind = false
+    let left = false
+    let right = false
+    for seed in 1..=128u64 {
+        let t = new_state_seeded(seed)
+        let ox = t.target_x - t.car_x
+        let oy = t.target_y - t.car_y
+        assert std.f32.hypot(ox, oy) >= TARGET_SPAWN_DIST_MIN - 0.5
+        if oy < -400.0 { ahead = true }
+        if oy > 400.0 { behind = true }
+        if ox < -400.0 { left = true }
+        if ox > 400.0 { right = true }
+    }
+    assert ahead && behind && left && right
+}
+
+test "edge arc reaches every screen edge and faces the racer" {
+    let ax = WINDOW_W * 0.5
+    let ay = WINDOW_H * CAR_SCREEN
+    let top = edge_marker(ax, -500.0, ax, ay, WINDOW_W, WINDOW_H)
+    assert near(top.0, ax) && near(top.1, TARGET_EDGE_MARGIN)
+    assert near(top.2, -std.f32.PI * 0.5)
+    let bottom = edge_marker(ax, WINDOW_H + 500.0, ax, ay, WINDOW_W, WINDOW_H)
+    assert near(bottom.0, ax) && near(bottom.1, WINDOW_H - TARGET_EDGE_MARGIN)
+    assert near(bottom.2, std.f32.PI * 0.5)
+    let right = edge_marker(WINDOW_W + 500.0, ay, ax, ay, WINDOW_W, WINDOW_H)
+    assert near(right.0, WINDOW_W - TARGET_EDGE_MARGIN) && near(right.1, ay)
+    assert near(right.2, 0.0)
+    let left = edge_marker(-500.0, ay, ax, ay, WINDOW_W, WINDOW_H)
+    assert near(left.0, TARGET_EDGE_MARGIN) && near(left.1, ay)
+    assert near(left.2, std.f32.PI)
 }
 
 test "driving into the target counts a hit and spawns another target" {
