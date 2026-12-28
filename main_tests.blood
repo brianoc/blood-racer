@@ -284,6 +284,43 @@ test "edge arc reaches every screen edge and faces the racer" {
     assert near(left.2, std.f32.PI)
 }
 
+test "edge arc starts bigger and grows from far away" {
+    let ax = WINDOW_W * 0.5
+    let ay = WINDOW_H * CAR_SCREEN
+    let boundary = WINDOW_W + TARGET_R
+    let far = target_edge_arc(boundary + TARGET_ARC_RANGE + 20.0, ay, ax, ay, WINDOW_W, WINDOW_H)
+    assert near(far.r, TARGET_ARC_MIN_R)
+    assert TARGET_ARC_MIN_R >= 16.0
+    assert near(far.x, WINDOW_W - TARGET_EDGE_MARGIN)
+    let mid = target_edge_arc(boundary + TARGET_ARC_RANGE * 0.5, ay, ax, ay, WINDOW_W, WINDOW_H)
+    assert mid.r > far.r + 1.0
+    assert mid.sweep > far.sweep
+    let near_edge = target_edge_arc(boundary + 1.0, ay, ax, ay, WINDOW_W, WINDOW_H)
+    assert near_edge.r > mid.r
+    assert near_edge.sweep > mid.sweep
+    assert TARGET_ARC_RANGE > 400.0
+}
+
+test "edge arc overlaps the real target at the screen edge" {
+    let ax = WINDOW_W * 0.5
+    let ay = WINDOW_H * CAR_SCREEN
+    let tx = WINDOW_W + TARGET_R + 0.01
+    let arc = target_edge_arc(tx, ay, ax, ay, WINDOW_W, WINDOW_H)
+    assert near(arc.x, tx)
+    assert near(arc.y, ay)
+    assert near(arc.r, TARGET_R)
+    assert near(arc.sweep, TAU)
+    assert near(arc.width, TARGET_RING_W)
+    assert near(arc.alpha, TARGET_RING_A)
+    let cx = WINDOW_W + TARGET_R + 0.01
+    let cy = -TARGET_R - 0.01
+    let corner = target_edge_arc(cx, cy, ax, ay, WINDOW_W, WINDOW_H)
+    assert near(corner.x, cx)
+    assert near(corner.y, cy)
+    assert near(corner.r, TARGET_R)
+    assert near(corner.sweep, TAU)
+}
+
 test "driving into the target counts a hit and spawns another target" {
     let s = new_state()
     s.obstacles.clear()

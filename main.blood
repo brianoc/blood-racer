@@ -18,7 +18,13 @@ pub const TAU: f32 = 6.2831855
 pub const CAM_OMEGA: f32 = 4.5
 pub const CAR_RADIUS: f32 = 14.0
 pub const TARGET_R: f32 = 44.0
-pub const TARGET_ARC_RANGE: f32 = 280.0
+pub const TARGET_RING_W: f32 = 5.0
+pub const TARGET_RING_A: f32 = 0.96
+pub const TARGET_ARC_RANGE: f32 = 560.0
+pub const TARGET_ARC_MIN_R: f32 = 18.0
+pub const TARGET_ARC_MIN_SWEEP: f32 = 0.8
+pub const TARGET_ARC_MIN_W: f32 = 1.6
+pub const TARGET_ARC_MIN_A: f32 = 0.20
 pub const TARGET_EDGE_MARGIN: f32 = 26.0
 pub const TARGET_SPAWN_DIST_MIN: f32 = 680.0
 pub const TARGET_SPAWN_DIST_SPAN: f32 = 280.0
@@ -936,6 +942,49 @@ pub fn edge_marker(tx: f32, ty: f32, ax: f32, ay: f32, vw: f32, vh: f32) -> (f32
     (mx, my, std.f32.atan2(my - ay, mx - ax))
 }
 
+/// Distance from the target centre to the padded screen rectangle where its full
+/// circle first becomes visible.
+pub fn target_screen_gap(tx: f32, ty: f32, vw: f32, vh: f32) -> f32 {
+    let ox = std.f32.max(0.0, std.f32.max(-TARGET_R - tx, tx - (vw + TARGET_R)))
+    let oy = std.f32.max(0.0, std.f32.max(-TARGET_R - ty, ty - (vh + TARGET_R)))
+    std.f32.hypot(ox, oy)
+}
+
+/// Screen-space geometry of the off-screen target arc. It grows from a larger
+/// minimal edge marker well before reaching the screen, then slides off the edge
+/// to match the real target circle exactly at the handoff.
+@derive(Copy, Show)
+pub struct TargetArc {
+    pub x: f32
+    pub y: f32
+    pub dir: f32
+    pub r: f32
+    pub sweep: f32
+    pub width: f32
+    pub alpha: f32
+    pub ease: f32
+}
+
+pub fn target_edge_arc(tx: f32, ty: f32, ax: f32, ay: f32, vw: f32, vh: f32) -> TargetArc {
+    let (mx, my, dir) = edge_marker(tx, ty, ax, ay, vw, vh)
+    let gap = target_screen_gap(tx, ty, vw, vh)
+    let near = std.f32.clamp(1.0 - gap / TARGET_ARC_RANGE, 0.0, 1.0)
+    let ease = near * near * (3.0 - 2.0 * near)
+    let dock_span = TARGET_R + TARGET_EDGE_MARGIN
+    let dock_near = std.f32.clamp(1.0 - gap / dock_span, 0.0, 1.0)
+    let dock = dock_near * dock_near * (3.0 - 2.0 * dock_near)
+    TargetArc {
+        x: mx + (tx - mx) * dock,
+        y: my + (ty - my) * dock,
+        dir,
+        r: TARGET_ARC_MIN_R + (TARGET_R - TARGET_ARC_MIN_R) * ease,
+        sweep: TARGET_ARC_MIN_SWEEP + (TAU - TARGET_ARC_MIN_SWEEP) * ease * ease,
+        width: TARGET_ARC_MIN_W + (TARGET_RING_W - TARGET_ARC_MIN_W) * ease,
+        alpha: TARGET_ARC_MIN_A + (TARGET_RING_A - TARGET_ARC_MIN_A) * ease,
+        ease,
+    }
+}
+
 pub fn paint(s: State, view_w: f32, view_h: f32, mut c: ui.canvas.Ctx) {
     let cam = s.cam_angle
 
@@ -994,7 +1043,7 @@ pub fn paint(s: State, view_w: f32, view_h: f32, mut c: ui.canvas.Ctx) {
             width: 12.0, ink: ui.Color.srgb(255u8, 214u8, 90u8, 0.30), caps: ui.CAP_ROUND,
         }
         let target_ring = ui.canvas.StrokeStyle {
-            width: 5.0, ink: ui.Color.srgb(255u8, 232u8, 132u8, 0.96), caps: ui.CAP_ROUND,
+            width: TARGET_RING_W, ink: ui.Color.srgb(255u8, 232u8, 132u8, TARGET_RING_A), caps: ui.CAP_ROUND,
         }
         c.arc(tp, TARGET_R, 0.0, TAU, target_glow)
         c.arc(tp, TARGET_R, 0.0, TAU, target_mid)
@@ -1002,20 +1051,23 @@ pub fn paint(s: State, view_w: f32, view_h: f32, mut c: ui.canvas.Ctx) {
     } else {
         let ax = view_w * 0.5
         let ay = view_h * CAR_SCREEN
-        let (mx, my, out_dir) = edge_marker(tp.x, tp.y, ax, ay, view_w, view_h)
-        let edge_dist = std.f32.hypot(tp.x - mx, tp.y - my)
-        let full_at = TARGET_R + TARGET_EDGE_MARGIN
-        let near = std.f32.clamp(1.0 - std.f32.max(0.0, edge_dist - full_at) / TARGET_ARC_RANGE, 0.0, 1.0)
-        let ease = near * near * (3.0 - 2.0 * near)
-        let arc_r = 9.0 + (TARGET_R - 9.0) * ease
-        let sweep = 0.55 + (TAU - 0.55) * ease * ease
-        let arc_w = 1.6 + 2.2 * ease
-        let arc_a = 0.20 + 0.55 * ease
-        let arc_st = ui.canvas.StrokeStyle {
-            width: arc_w, ink: ui.Color.srgb(255u8, 214u8, 90u8, arc_a), caps: ui.CAP_ROUND,
+        let arc = target_edge_arc(tp.x, tp.y, ax, ay, view_w, view_h)
+        let a0 = arc.dir - arc.sweep * 0.5
+        let arc_center = ui.canvas.Pt.new(arc.x, arc.y)
+        if arc.ease > 0.001 {
+            let arc_glow = ui.canvas.StrokeStyle {
+                width: 26.0, ink: ui.Color.srgb(255u8, 214u8, 90u8, 0.12 * arc.ease), caps: ui.CAP_ROUND,
+            }
+            let arc_mid = ui.canvas.StrokeStyle {
+                width: 12.0, ink: ui.Color.srgb(255u8, 214u8, 90u8, 0.30 * arc.ease), caps: ui.CAP_ROUND,
+            }
+            c.arc(arc_center, arc.r, a0, a0 + arc.sweep, arc_glow)
+            c.arc(arc_center, arc.r, a0, a0 + arc.sweep, arc_mid)
         }
-        let a0 = out_dir - sweep * 0.5
-        c.arc(ui.canvas.Pt.new(mx, my), arc_r, a0, a0 + sweep, arc_st)
+        let arc_st = ui.canvas.StrokeStyle {
+            width: arc.width, ink: ui.Color.srgb(255u8, 232u8, 132u8, arc.alpha), caps: ui.CAP_ROUND,
+        }
+        c.arc(arc_center, arc.r, a0, a0 + arc.sweep, arc_st)
     }
 
     // Obstacles stay fixed in the world and are avoided by steering the spline.
