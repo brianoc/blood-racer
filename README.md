@@ -2,7 +2,7 @@
 
 A small top-down racing game written in Blood with the native `ui` package. A stylised arrow travels forward at constant speed along a glowing spline over a world grid. Grab the line anywhere ahead of the arrow and pull it sideways to bend the track: a wide arc sweeps from the racer's position to the dragged point under the finger, then straightens again along the new direction. The camera eases toward the new heading as the arrow steers through the bend. The view is portrait.
 
-A glowing target marks a random point around the racer. Drive into the circle to claim it and spawn the next target. When the target is off screen, a subtle edge arc on the screen edge points toward it, curved to face the racer; it starts growing well before the target reaches the edge and slides off the edge to overlap the real target circle as it comes into view. Red obstacles sit around the track; hitting one crashes the run and resets the track, so steer around them while chasing the target.
+A glowing target marks a random point around the racer. Drive into the circle to claim it and spawn the next target. When the target is off screen, a subtle edge arc on the screen edge points toward it, curved to face the racer; it starts growing well before the target reaches the edge, stays at most a quarter circle while on the edge, then slides off the edge and opens into the full circle to overlap the real target as it comes into view. Red obstacles sit around the track; hitting one crashes the run and resets the track, so steer around them while chasing the target.
 
 ## Controls
 

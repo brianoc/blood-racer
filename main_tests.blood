@@ -301,6 +301,20 @@ test "edge arc starts bigger and grows from far away" {
     assert TARGET_ARC_RANGE > 400.0
 }
 
+test "edge arc stays within a quarter circle until it starts docking" {
+    let ax = WINDOW_W * 0.5
+    let ay = WINDOW_H * CAR_SCREEN
+    let boundary = WINDOW_W + TARGET_R
+    let dock_span = TARGET_R + TARGET_EDGE_MARGIN
+    for k in 0..12u64 {
+        let gap = dock_span + 1.0 + k.to_f32() * 37.0
+        let arc = target_edge_arc(boundary + gap, ay, ax, ay, WINDOW_W, WINDOW_H)
+        assert arc.sweep <= TARGET_ARC_EDGE_SWEEP + 0.01
+        assert arc.sweep <= TAU * 0.25 + 0.01
+        assert arc.x + arc.r <= WINDOW_W + 0.75
+    }
+}
+
 test "edge arc overlaps the real target at the screen edge" {
     let ax = WINDOW_W * 0.5
     let ay = WINDOW_H * CAR_SCREEN
