@@ -1,0 +1,52 @@
+namespace racer_android
+
+pub struct Session {
+    pub surface: ui.android.Surface<racer.Msg>
+    pub app: racer.RacerApp
+}
+
+@export("blood_android_open")
+pub fn android_open(snapshot: [u8]) -> u64 {
+    let _ = snapshot
+    let surface = ui.android.Surface.new<racer.Msg>(64u64, ui.tokens.Theme.Dark)
+    let state = racer.new_state()
+    state.touch = true
+    let app = racer.RacerApp { state }
+    let session = Session { surface: move surface, app: move app }
+    match std.hot.try_box_new<Session>(move session) {
+        .Ok(handle) => handle,
+        .Err(_) => 0u64,
+    }
+}
+
+@export("blood_android_close")
+pub fn android_close(handle: u64) -> bool {
+    std.hot.try_box_drop<Session>(handle)
+}
+
+@export("blood_android_event")
+pub fn android_event(handle: u64, kind: u32, mods: u32, a: i32, b: i32, now_ns: u64, reduce_motion: bool, text: [u8]) -> u32 {
+    let _ = reduce_motion
+    let _ = text
+    provide { ui.WindowHost } {
+        let ev = ui.engine.HostEvent { kind, mods, a, b, t_ns: now_ns }
+        let out: Option<u32> = std.hot.try_with_box_mut<Session, u32>(handle) { mut session =>
+            ui.android.route(mut session.surface.inner.window, mut session.app, ev)
+            if kind == ui.engine.EV_TICK {
+                session.surface.frame(session.app, handle)
+            }
+            session.surface.requests(0u32, false)
+        }
+        match out {
+            .Some(flags) => flags,
+            .None => 0u32,
+        }
+    }
+}
+
+@export("blood_android_snapshot")
+pub fn android_snapshot(handle: u64, mut out: [u8]) -> u64 {
+    let _ = handle
+    let _ = out
+    0u64
+}

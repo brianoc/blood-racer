@@ -1,0 +1,15 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/racer
+/.vis/
+/android/apk-stage/
+/android/libracer.so
+/android/racer.apk
+/android/racer.apk.idsig
+/android/debug.keystore

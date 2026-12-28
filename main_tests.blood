@@ -1,0 +1,411 @@
+namespace racer
+
+priv fn near(a: f32, b: f32) -> bool {
+    std.f32.abs(a - b) < 0.75
+}
+
+priv fn near_pt(p: P, x: f32, y: f32) -> bool {
+    near(p.x, x) && near(p.y, y)
+}
+
+priv fn track_near(s: State, x: f32, y: f32, tol: f32) -> bool {
+    let n = s.waypoints.len()
+    for i in 0..n {
+        let w = s.waypoints[i]
+        if std.f32.hypot(w.x - x, w.y - y) <= tol { return true }
+    }
+    for i in 0..n - 1u64 {
+        for k in 0..=16u64 {
+            let t = k.to_f32() / 16.0
+            let p = seg_point(s.waypoints, i, t)
+            if std.f32.hypot(p.x - x, p.y - y) <= tol { return true }
+        }
+    }
+    false
+}
+
+priv fn check_frame(s: State, prev_cam: f32) -> f32 {
+    let cam = s.cam_angle
+    assert std.f32.is_finite(cam)
+    assert std.f32.is_finite(s.car_x) && std.f32.is_finite(s.car_y)
+    assert std.f32.abs(cam - prev_cam) < 0.08
+    let visible: u64 = 0u64
+    for k in 0..12u64 {
+        let dist = k.to_f32() * 45.0
+        let pose = point_ahead(s.waypoints, s.car_seg, s.car_t, dist)
+        assert std.f32.is_finite(pose.x) && std.f32.is_finite(pose.y)
+        let sp = view_pt(pt(pose.x, pose.y), s.car_x, s.car_y, WINDOW_W, WINDOW_H, cam)
+        if sp.x >= 0.0 && sp.x <= WINDOW_W && sp.y >= 0.0 && sp.y <= WINDOW_H {
+            visible += 1u64
+        }
+    }
+    assert visible >= 5u64
+    cam
+}
+
+test "track starts straight through the arrow" {
+    let s = new_state()
+    assert s.waypoints.len() > 8u64
+    assert near(s.car_x, 0.0) && near(s.car_y, 0.0)
+    assert std.f32.abs(heading_at(s.waypoints, s.car_seg, s.car_t)) < 0.01
+    let p = seg_point(s.waypoints, s.car_seg, s.car_t)
+    assert near(p.x, 0.0) && near(p.y, 0.0)
+    let a = point_ahead(s.waypoints, s.car_seg, s.car_t, 200.0)
+    assert near(a.x, 0.0) && near(a.y, -200.0)
+}
+
+test "arrow advances forward at constant speed on the straight line" {
+    let s = new_state()
+    let y0 = s.car_y
+    advance(mut s, 1.0 / 60.0)
+    let moved = y0 - s.car_y
+    assert moved > 4.0 && moved < 5.0
+    assert near(s.car_y, -SPEED / 60.0)
+    assert near(s.car_x, 0.0)
+}
+
+test "tapping the line and dragging bends it into a spline" {
+    let s = new_state()
+    assert begin_drag(mut s, 0.0, -230.0)
+    assert s.dragging
+    assert s.fingers.len() == 0u64
+    drag_to(mut s, 160.0, -250.0, .First)
+    assert s.fingers.len() == 1u64
+    let f = s.fingers[0u64]
+    assert near_pt(f, 160.0, -250.0)
+    assert track_near(s, f.x, f.y, 0.25)
+    end_drag(mut s)
+    assert !s.dragging
+    assert track_near(s, 160.0, -250.0, 0.5)
+    let max_cam: f32 = 0.0
+    for _ in 0..240u64 {
+        advance(mut s, 1.0 / 60.0)
+        if std.f32.abs(s.cam_angle) > max_cam { max_cam = std.f32.abs(s.cam_angle) }
+    }
+    assert max_cam > 0.15
+    assert std.f32.hypot(s.car_x, s.car_y) > 300.0
+}
+
+test "a tap away from the line does not grab it" {
+    let s = new_state()
+    assert !begin_drag(mut s, 200.0, -230.0)
+    assert !s.dragging
+}
+
+test "a tap behind or on the arrow does not grab the line" {
+    let s = new_state()
+    assert !begin_drag(mut s, 0.0, 20.0)
+    assert !begin_drag(mut s, 0.0, 0.0)
+    assert !s.dragging
+}
+
+test "two and three fingers build a wider spline, up to three fingers" {
+    let s = new_state()
+    assert begin_drag(mut s, 0.0, -225.0)
+    drag_to(mut s, -140.0, -245.0, .First)
+    assert add_finger(mut s, 120.0, -270.0)
+    assert s.fingers.len() == 2u64
+    assert add_finger(mut s, 0.0, -288.0)
+    assert s.fingers.len() == 3u64
+    assert !add_finger(mut s, 50.0, -280.0)
+    assert s.fingers.len() == 3u64
+    let f0 = s.fingers[0u64]
+    let f1 = s.fingers[1u64]
+    let f2 = s.fingers[2u64]
+    assert near_pt(f0, -140.0, -245.0)
+    assert near_pt(f1, 120.0, -270.0)
+    assert near_pt(f2, 0.0, -288.0)
+    assert track_near(s, f0.x, f0.y, 0.5)
+    assert track_near(s, f1.x, f1.y, 0.5)
+    assert track_near(s, f2.x, f2.y, 0.5)
+    assert s.waypoints.len() > 12u64
+}
+
+test "the bend is a wide arc from the racer to the finger" {
+    let s = new_state()
+    assert begin_drag(mut s, 0.0, -230.0)
+    drag_to(mut s, 220.0, -260.0, .First)
+    let f = s.fingers[0u64]
+    assert near_pt(f, 220.0, -260.0)
+    let seg = s.edit_index - 1u64
+    let h0 = heading_at(s.waypoints, seg, 0.02)
+    assert h0 > 0.0 && h0 < 0.15
+    let prev = h0
+    for k in 1..24u64 {
+        let t = 0.02 + k.to_f32() * 0.04
+        let h = heading_at(s.waypoints, seg, t)
+        assert h > prev
+        prev = h
+    }
+    assert heading_at(s.waypoints, seg, 1.0) > 0.5
+    end_drag(mut s)
+}
+
+test "the arc keeps curving almost all the way to the finger" {
+    let s = new_state()
+    assert begin_drag(mut s, 0.0, -230.0)
+    drag_to(mut s, 220.0, -600.0, .First)
+    let seg = s.edit_index - 1u64
+    let final_h = heading_at(s.waypoints, seg, 1.0)
+    let quarter_h = heading_at(s.waypoints, seg, 0.75)
+    assert final_h - quarter_h > final_h * 0.1
+    assert final_h > quarter_h
+    end_drag(mut s)
+}
+
+test "pulling the touch point behind the racer keeps a visible line" {
+    let s = new_state()
+    assert begin_drag(mut s, 0.0, -230.0)
+    drag_to(mut s, 200.0, 120.0, .First)
+    let f = s.fingers[0u64]
+    assert near_pt(f, 200.0, -200.0)
+    assert f.y < s.car_y - MIN_AHEAD + 0.01
+    assert track_near(s, f.x, f.y, 0.25)
+    let a = point_ahead(s.waypoints, s.car_seg, s.car_t, 400.0)
+    assert std.f32.is_finite(a.x) && std.f32.is_finite(a.y)
+    assert std.f32.hypot(a.x - s.car_x, a.y - s.car_y) < 500.0
+    let seg = s.edit_index - 1u64
+    assert std.f32.abs(heading_at(s.waypoints, seg, 1.0)) < 1.4
+    end_drag(mut s)
+}
+
+test "the dragged spline point sits under the finger and straightens past it" {
+    let s = new_state()
+    assert begin_drag(mut s, 0.0, -230.0)
+    drag_to(mut s, 160.0, -230.0, .First)
+    let f = s.fingers[0u64]
+    assert near_pt(f, 160.0, -230.0)
+    assert track_near(s, f.x, f.y, 0.25)
+    let last_idx = s.edit_index
+    let dir = dir_at(s.waypoints, last_idx)
+    for i in last_idx + 1u64..s.waypoints.len() {
+        let p = s.waypoints[i]
+        let dx = p.x - f.x
+        let dy = p.y - f.y
+        let cross = dx * dir.y - dy * dir.x
+        assert std.f32.abs(cross) < 0.75
+        assert dx * dir.x + dy * dir.y > 0.0
+    }
+    let far = point_ahead(s.waypoints, s.car_seg, s.car_t, 1000.0)
+    assert far.x > 200.0
+    end_drag(mut s)
+    s.obstacles.clear()
+    s.obstacle_spawn_dist = 1000000.0
+    let prev_cam = s.cam_angle
+    for _ in 0..240u64 {
+        advance(mut s, 1.0 / 60.0)
+        prev_cam = check_frame(s, prev_cam)
+    }
+}
+
+test "camera lags, accelerates, decelerates and settles on the new heading" {
+    let s = new_state()
+    assert begin_drag(mut s, 0.0, -230.0)
+    drag_to(mut s, 160.0, -230.0, .First)
+    end_drag(mut s)
+    for _ in 0..15u64 {
+        advance(mut s, 1.0 / 60.0)
+    }
+    s.cam_angle = 0.0
+    s.cam_vel = 0.0
+    let target = heading_at(s.waypoints, s.car_seg, s.car_t)
+    assert target > 0.25
+    update_camera(mut s, 1.0 / 60.0)
+    assert s.cam_angle > 0.0
+    assert s.cam_angle < target * 0.1
+    assert s.cam_vel > 0.0
+    let first_step = s.cam_angle
+    let prev = s.cam_angle
+    let peak = first_step
+    let rose = false
+    let fell = false
+    for _ in 1..180u64 {
+        update_camera(mut s, 1.0 / 60.0)
+        let step = s.cam_angle - prev
+        if step > peak { peak = step }
+        if step > first_step * 1.2 { rose = true }
+        if rose && step < peak * 0.3 { fell = true }
+        prev = s.cam_angle
+    }
+    assert rose
+    assert fell
+    assert std.f32.abs(s.cam_angle - target) < 0.02
+    assert std.f32.abs(s.cam_vel) < 0.05
+}
+
+test "the track keeps extending ahead and pruning behind off screen" {
+    let s = new_state()
+    for _ in 0..600u64 {
+        advance(mut s, 1.0 / 60.0)
+    }
+    assert s.car_y < -2000.0
+    assert length_behind(s.waypoints, s.car_seg, s.car_t) > BEHIND_SPAN - 200.0
+    assert length_ahead(s.waypoints, s.car_seg, s.car_t) > AHEAD_SPAN - 160.0
+    assert s.waypoints.len() < 45u64
+}
+
+test "the target spawns off screen and off to the side" {
+    let s = new_state()
+    let dx = s.target_x - s.car_x
+    let dy = s.target_y - s.car_y
+    assert std.f32.hypot(dx, dy) > 680.0
+    assert std.f32.abs(dx) > 180.0
+    assert s.obstacles.len() > 0u64
+}
+
+test "driving into the target counts a hit and spawns another target" {
+    let s = new_state()
+    s.obstacles.clear()
+    s.obstacle_spawn_dist = 100000.0
+    s.target_x = 0.0
+    s.target_y = -4.0
+    s.target_hits = 0u64
+    advance(mut s, 1.0 / 60.0)
+    assert s.target_hits == 1u64
+    assert std.f32.hypot(s.target_x - s.car_x, s.target_y - s.car_y) > 400.0
+}
+
+test "hitting an obstacle crashes the run and resets the track" {
+    let s = new_state()
+    s.obstacles.clear()
+    s.obstacle_spawn_dist = 100000.0
+    s.obstacles.push(Obstacle { x: 0.0, y: -4.0, r: 20.0 })
+    s.crashes = 0u64
+    advance(mut s, 1.0 / 60.0)
+    assert s.crashes == 1u64
+    assert near(s.car_y, 0.0)
+    assert near(s.car_x, 0.0)
+    assert s.obstacles.len() > 0u64
+}
+
+test "pointer input through the headless scene shapes the line" {
+    let s = new_state()
+    let w = ui.Scene.open<Msg>(64u64, WINDOW_W, WINDOW_H)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let down_y = WINDOW_H * CAR_SCREEN - 230.0
+    w.input_with(mut s, .Down { x: WINDOW_W * 0.5, y: down_y }, draw, on)
+    assert s.dragging
+    let move_y = down_y - 20.0
+    w.input_with(mut s, .Move { x: WINDOW_W * 0.5 + 150.0, y: move_y }, draw, on)
+    assert s.fingers.len() == 1u64
+    w.input_with(mut s, .Up { x: WINDOW_W * 0.5 + 150.0, y: move_y }, draw, on)
+    assert !s.dragging
+    assert track_near(s, 150.0, -250.0, 0.75)
+}
+
+test "shift and option drag extra spline points" {
+    let s = new_state()
+    assert begin_drag(mut s, 0.0, -225.0)
+    drag_to(mut s, -140.0, -245.0, .First)
+    assert s.fingers.len() == 1u64
+    drag_to(mut s, 120.0, -270.0, .Second)
+    assert s.fingers.len() == 2u64
+    drag_to(mut s, 0.0, -288.0, .Third)
+    assert s.fingers.len() == 3u64
+    let count = s.waypoints.len()
+    drag_to(mut s, 80.0, -235.0, .First)
+    let f0 = s.fingers[0u64]
+    assert near(f0.x, 80.0)
+    assert track_near(s, f0.x, f0.y, 0.5)
+    drag_to(mut s, 200.0, -280.0, .Third)
+    assert s.fingers.len() == 3u64
+    assert s.waypoints.len() == count
+    assert near(s.fingers[2u64].x, 200.0)
+    end_drag(mut s)
+}
+
+test "touch drag uses the draggable control and follows the finger" {
+    let s = new_state()
+    s.touch = true
+    let w = ui.Scene.open<Msg>(64u64, WINDOW_W, WINDOW_H)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let down_y = WINDOW_H * CAR_SCREEN - 230.0
+    w.input_with(mut s, .Down { x: WINDOW_W * 0.5, y: down_y }, draw, on)
+    assert s.dragging
+    assert w.is_dragging()
+    let move_y = down_y - 20.0
+    w.input_with(mut s, .Move { x: WINDOW_W * 0.5 + 150.0, y: move_y }, draw, on)
+    assert s.fingers.len() == 1u64
+    assert w.is_dragging()
+    w.input_with(mut s, .Up { x: WINDOW_W * 0.5 + 150.0, y: move_y }, draw, on)
+    assert !s.dragging
+    assert track_near(s, 150.0, -250.0, 0.75)
+}
+
+test "simulated steering stays smooth and keeps the track visible" {
+    let s = new_state()
+    s.obstacles.clear()
+    s.obstacle_spawn_dist = 1000000.0
+    let prev_cam = s.cam_angle
+    for g in 0..12u64 {
+        for _ in 0..20u64 {
+            advance(mut s, 1.0 / 60.0)
+            prev_cam = check_frame(s, prev_cam)
+        }
+        let pose = point_ahead(s.waypoints, s.car_seg, s.car_t, 230.0)
+        let touch = view_pt(pt(pose.x, pose.y), s.car_x, s.car_y, WINDOW_W, WINDOW_H, s.cam_angle)
+        let tw = world_pt(touch.x, touch.y, s.car_x, s.car_y, WINDOW_W, WINDOW_H, s.cam_angle)
+        assert begin_drag(mut s, tw.x, tw.y)
+        let dir = if g % 4u64 == 2u64 { -1.0 } else { 1.0 }
+        for step in 0..30u64 {
+            advance(mut s, 1.0 / 60.0)
+            let fsx = touch.x + dir * step.to_f32() * 3.0
+            let fsy = touch.y - step.to_f32() * 0.4
+            let fw = world_pt(fsx, fsy, s.car_x, s.car_y, WINDOW_W, WINDOW_H, s.cam_angle)
+            drag_to(mut s, fw.x, fw.y, .First)
+            prev_cam = check_frame(s, prev_cam)
+        }
+        end_drag(mut s)
+    }
+}
+
+test "dragging the touch point behind the moving racer stays stable" {
+    let s = new_state()
+    s.obstacles.clear()
+    s.obstacle_spawn_dist = 1000000.0
+    let prev_cam = s.cam_angle
+    for g in 0..6u64 {
+        for _ in 0..15u64 {
+            advance(mut s, 1.0 / 60.0)
+            prev_cam = check_frame(s, prev_cam)
+        }
+        let pose = point_ahead(s.waypoints, s.car_seg, s.car_t, 230.0)
+        let touch = view_pt(pt(pose.x, pose.y), s.car_x, s.car_y, WINDOW_W, WINDOW_H, s.cam_angle)
+        let tw = world_pt(touch.x, touch.y, s.car_x, s.car_y, WINDOW_W, WINDOW_H, s.cam_angle)
+        assert begin_drag(mut s, tw.x, tw.y)
+        let dir = if g % 2u64 == 0u64 { 1.0 } else { -1.0 }
+        for step in 0..30u64 {
+            advance(mut s, 1.0 / 60.0)
+            let fsx = touch.x + dir * step.to_f32() * 4.0
+            let fsy = touch.y + step.to_f32() * 10.0
+            let fw = world_pt(fsx, fsy, s.car_x, s.car_y, WINDOW_W, WINDOW_H, s.cam_angle)
+            drag_to(mut s, fw.x, fw.y, .First)
+            prev_cam = check_frame(s, prev_cam)
+        }
+        end_drag(mut s)
+    }
+}
+
+test "screen-right steering keeps working through repeated right turns" {
+    let s = new_state()
+    s.obstacles.clear()
+    s.obstacle_spawn_dist = 1000000.0
+    for _ in 0..4u64 {
+        for _ in 0..100u64 {
+            advance(mut s, 1.0 / 60.0)
+        }
+        let pose = point_ahead(s.waypoints, s.car_seg, s.car_t, 220.0)
+        let touch = view_pt(pt(pose.x, pose.y), s.car_x, s.car_y, WINDOW_W, WINDOW_H, s.cam_angle)
+        let finger = ui.canvas.Pt.new(touch.x + 130.0, touch.y)
+        let fw = world_pt(finger.x, finger.y, s.car_x, s.car_y, WINDOW_W, WINDOW_H, s.cam_angle)
+        let in_dir = seg_forward(s.waypoints, s.car_seg, s.car_t)
+        assert begin_drag(mut s, pose.x, pose.y)
+        drag_to(mut s, fw.x, fw.y, .First)
+        end_drag(mut s)
+        let out_dir = dir_at(s.waypoints, s.waypoints.len() - 1u64)
+        let cross = in_dir.x * out_dir.y - in_dir.y * out_dir.x
+        assert cross > 0.05
+    }
+}

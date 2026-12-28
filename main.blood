@@ -1,0 +1,1098 @@
+namespace racer
+
+pub const WINDOW_W: f32 = 600.0
+pub const WINDOW_H: f32 = 840.0
+pub const CAR_SCREEN: f32 = 0.72
+pub const SPEED: f32 = 280.0
+pub const SPACING: f32 = 150.0
+pub const AHEAD_SPAN: f32 = 1400.0
+pub const BEHIND_SPAN: f32 = 800.0
+pub const TAP_RADIUS: f32 = 52.0
+pub const MIN_AHEAD: f32 = 36.0
+pub const MIN_GAP: f32 = 8.0
+pub const MAX_BEND_SLOPE: f32 = 1.0
+pub const MAX_FINGERS: u64 = 3u64
+pub const TAIL_POINTS: u64 = 12u64
+pub const GRID_SPACING: f32 = 96.0
+pub const TAU: f32 = 6.2831855
+pub const CAM_OMEGA: f32 = 4.5
+pub const CAR_RADIUS: f32 = 14.0
+pub const TARGET_R: f32 = 44.0
+pub const TARGET_ARC_RANGE: f32 = 280.0
+pub const TARGET_EDGE_MARGIN: f32 = 26.0
+pub const TARGET_SPAWN_DIST_MIN: f32 = 680.0
+pub const TARGET_SPAWN_DIST_SPAN: f32 = 280.0
+pub const TARGET_SPAWN_SIDE_MIN: f32 = 220.0
+pub const TARGET_SPAWN_SIDE_SPAN: f32 = 260.0
+pub const OBSTACLE_AHEAD: f32 = 1300.0
+pub const OBSTACLE_MIN_R: f32 = 22.0
+pub const OBSTACLE_MAX_R: f32 = 34.0
+pub const OBSTACLE_OFFSET_MIN: f32 = 62.0
+pub const OBSTACLE_OFFSET_MAX: f32 = 190.0
+
+/// A 2D point or vector. Waypoints may carry a fixed forward direction.
+@derive(Copy, Eq, Show)
+pub struct P {
+    pub x: f32
+    pub y: f32
+    pub tx: f32 = 0.0
+    pub ty: f32 = -1.0
+    pub fixed: bool = false
+}
+
+pub fn pt(x: f32, y: f32) -> P {
+    P { x, y }
+}
+
+pub fn unit(dx: f32, dy: f32) -> P {
+    let l = std.f32.hypot(dx, dy)
+    if l > 0.000001 { pt(dx / l, dy / l) } else { pt(0.0, -1.0) }
+}
+
+pub fn with_dir(p: P, dx: f32, dy: f32) -> P {
+    let u = unit(dx, dy)
+    P { x: p.x, y: p.y, tx: u.x, ty: u.y, fixed: true }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Obstacle {
+    pub x: f32
+    pub y: f32
+    pub r: f32
+}
+
+@derive(Copy, Eq, Show)
+pub struct Pose {
+    pub x: f32
+    pub y: f32
+    pub fx: f32
+    pub fy: f32
+}
+
+@derive(Copy, Eq)
+pub enum FingerSlot {
+    First
+    Second
+    Third
+}
+
+@derive(Copy, Eq)
+pub enum Msg {
+    Tick
+    Down { x: f32, y: f32 }
+    Move { x: f32, y: f32, shift: bool, opt: bool }
+    Up { x: f32, y: f32 }
+    Cancel
+}
+
+/// One game frame. `waypoints` runs from behind the racer to the far end ahead.
+pub struct State {
+    pub waypoints: Vec<P> = []
+    pub car_x: f32 = 0.0
+    pub car_y: f32 = 0.0
+    pub car_seg: u64 = 0u64
+    pub car_t: f32 = 0.0
+    pub dragging: bool = false
+    pub running: bool = false
+    pub last_ns: u64 = 0u64
+    pub anchor: P = P { x: 0.0, y: 0.0 }
+    pub edit_index: u64 = 0u64
+    pub fingers: Vec<P> = []
+    pub cam_angle: f32 = 0.0
+    pub cam_vel: f32 = 0.0
+    pub touch: bool = false
+    pub rng_seed: u64 = 0x9e3779b97f4a7c15u64
+    pub target_x: f32 = 0.0
+    pub target_y: f32 = -700.0
+    pub target_hits: u64 = 0u64
+    pub crashes: u64 = 0u64
+    pub obstacle_spawn_dist: f32 = 280.0
+    pub obstacles: Vec<Obstacle> = []
+}
+
+pub fn reset_track(mut s: State) {
+    s.waypoints.clear()
+    let y0: f32 = SPACING * 3.0
+    let y = y0
+    while y > -(AHEAD_SPAN + SPACING) {
+        s.waypoints.push(pt(0.0, y))
+        y -= SPACING
+    }
+    s.car_x = 0.0
+    s.car_y = 0.0
+    s.car_seg = 3u64
+    s.car_t = 0.0
+    s.cam_angle = 0.0
+    s.cam_vel = 0.0
+    s.dragging = false
+    s.fingers.clear()
+    s.edit_index = 0u64
+    s.anchor = pt(0.0, 0.0)
+    s.obstacles.clear()
+    s.obstacle_spawn_dist = 280.0
+}
+
+pub fn new_state_seeded(seed: u64) -> State {
+    let s = State { rng_seed: seed }
+    reset_track(mut s)
+    spawn_target(mut s)
+    ensure_obstacles(mut s)
+    s
+}
+
+pub fn new_state() -> State {
+    new_state_seeded(0x9e3779b97f4a7c15u64)
+}
+
+pub fn insert_at(mut v: Vec<P>, i: u64, p: P) -> bool {
+    try {
+        v.insert(i, move p)?
+        true
+    } catch {
+        NotFound {} => false
+    }
+}
+
+pub fn remove_at(mut v: Vec<P>, i: u64) -> bool {
+    try {
+        let _ = v.remove(i)?
+        true
+    } catch {
+        NotFound {} => false
+    }
+}
+
+pub fn remove_obstacle_at(mut v: Vec<Obstacle>, i: u64) -> bool {
+    try {
+        let _ = v.remove(i)?
+        true
+    } catch {
+        NotFound {} => false
+    }
+}
+
+pub fn next_unit(mut s: State) -> f32 {
+    let rng = std.rand.seeded(s.rng_seed)
+    let v = rng.unit_f32()
+    s.rng_seed = rng.next()
+    v
+}
+
+pub fn near_obstacle(obs: [Obstacle], x: f32, y: f32, extra: f32) -> bool {
+    for i in 0..obs.len() {
+        let o = obs[i]
+        let dx = x - o.x
+        let dy = y - o.y
+        let rr = o.r + extra
+        if dx * dx + dy * dy < rr * rr { return true }
+    }
+    false
+}
+
+/// Forward tangent direction at waypoint `i`.
+pub fn dir_at(wps: [P], i: u64) -> P {
+    let n = wps.len()
+    if n == 0u64 { return pt(0.0, -1.0) }
+    let p = wps[i]
+    if p.fixed { return unit(p.tx, p.ty) }
+    if n == 1u64 { return pt(0.0, -1.0) }
+    let a = if i == 0u64 { wps[0u64] } else { wps[i - 1u64] }
+    let b = if i + 1u64 >= n { wps[n - 1u64] } else { wps[i + 1u64] }
+    unit(b.x - a.x, b.y - a.y)
+}
+
+/// Cubic Hermite segment between waypoints `i` and `i + 1`.
+pub fn seg_point(wps: [P], i: u64, t: f32) -> P {
+    let a = wps[i]
+    let b = wps[i + 1u64]
+    let len = std.f32.hypot(b.x - a.x, b.y - a.y)
+    let d0 = dir_at(wps, i)
+    let d1 = dir_at(wps, i + 1u64)
+    let m0x = d0.x * len
+    let m0y = d0.y * len
+    let m1x = d1.x * len
+    let m1y = d1.y * len
+    let t2 = t * t
+    let t3 = t2 * t
+    let h00 = 2.0 * t3 - 3.0 * t2 + 1.0
+    let h10 = t3 - 2.0 * t2 + t
+    let h01 = -2.0 * t3 + 3.0 * t2
+    let h11 = t3 - t2
+    pt(h00 * a.x + h10 * m0x + h01 * b.x + h11 * m1x,
+        h00 * a.y + h10 * m0y + h01 * b.y + h11 * m1y)
+}
+
+pub fn seg_deriv(wps: [P], i: u64, t: f32) -> P {
+    let a = wps[i]
+    let b = wps[i + 1u64]
+    let len = std.f32.hypot(b.x - a.x, b.y - a.y)
+    let d0 = dir_at(wps, i)
+    let d1 = dir_at(wps, i + 1u64)
+    let m0x = d0.x * len
+    let m0y = d0.y * len
+    let m1x = d1.x * len
+    let m1y = d1.y * len
+    let t2 = t * t
+    let d00 = 6.0 * t2 - 6.0 * t
+    let d10 = 3.0 * t2 - 4.0 * t + 1.0
+    let d01 = -6.0 * t2 + 6.0 * t
+    let d11 = 3.0 * t2 - 2.0 * t
+    pt(d00 * a.x + d10 * m0x + d01 * b.x + d11 * m1x,
+        d00 * a.y + d10 * m0y + d01 * b.y + d11 * m1y)
+}
+
+pub fn seg_bezier(wps: [P], i: u64) -> (P, P, P, P) {
+    let a = wps[i]
+    let b = wps[i + 1u64]
+    let len = std.f32.hypot(b.x - a.x, b.y - a.y)
+    let d0 = dir_at(wps, i)
+    let d1 = dir_at(wps, i + 1u64)
+    let c1 = pt(a.x + d0.x * len / 3.0, a.y + d0.y * len / 3.0)
+    let c2 = pt(b.x - d1.x * len / 3.0, b.y - d1.y * len / 3.0)
+    (a, c1, c2, b)
+}
+
+pub fn seg_len_approx(wps: [P], i: u64, t0: f32, t1: f32) -> f32 {
+    let steps: u64 = 4u64
+    let first = seg_point(wps, i, t0)
+    let prevx = first.x
+    let prevy = first.y
+    let total: f32 = 0.0
+    let k: u64 = 1u64
+    while k <= steps {
+        let t = t0 + (t1 - t0) * (k.to_f32() / steps.to_f32())
+        let p = seg_point(wps, i, t)
+        total += std.f32.hypot(p.x - prevx, p.y - prevy)
+        prevx = p.x
+        prevy = p.y
+        k += 1u64
+    }
+    total
+}
+
+pub fn heading_at(wps: [P], i: u64, t: f32) -> f32 {
+    let d = seg_deriv(wps, i, t)
+    std.f32.atan2(d.x, -d.y)
+}
+
+pub fn seg_forward(wps: [P], i: u64, t: f32) -> P {
+    let d = seg_deriv(wps, i, t)
+    unit(d.x, d.y)
+}
+
+pub fn wrap_angle(a: f32) -> f32 {
+    let x = a
+    while x > std.f32.PI { x -= TAU }
+    while x < -std.f32.PI { x += TAU }
+    x
+}
+
+/// Ease the camera toward the track heading with a critically damped spring so it
+/// accelerates into the turn and decelerates as it settles.
+pub fn update_camera(mut s: State, dt: f32) {
+    let d = std.f32.clamp(dt, 0.0, 0.05)
+    if d <= 0.0 { return }
+    let target = heading_at(s.waypoints, s.car_seg, s.car_t)
+    let diff = wrap_angle(target - s.cam_angle)
+    let accel = CAM_OMEGA * CAM_OMEGA * diff - 2.0 * CAM_OMEGA * s.cam_vel
+    s.cam_vel += accel * d
+    s.cam_angle += s.cam_vel * d
+}
+
+pub fn length_ahead(wps: [P], seg0: u64, t0: f32) -> f32 {
+    let n = wps.len()
+    if seg0 + 1u64 >= n { return 0.0 }
+    let total = seg_len_approx(wps, seg0, t0, 1.0)
+    let i: u64 = seg0 + 1u64
+    while i + 1u64 < n {
+        total += seg_len_approx(wps, i, 0.0, 1.0)
+        i += 1u64
+    }
+    total
+}
+
+pub fn length_behind(wps: [P], seg0: u64, t0: f32) -> f32 {
+    let total: f32 = 0.0
+    let i: u64 = 0u64
+    while i < seg0 {
+        total += seg_len_approx(wps, i, 0.0, 1.0)
+        i += 1u64
+    }
+    total += seg_len_approx(wps, seg0, 0.0, t0)
+    total
+}
+
+pub fn length_between(wps: [P], seg0: u64, t0: f32, seg1: u64, t1: f32) -> f32 {
+    if seg1 < seg0 { return 0.0 }
+    if seg1 == seg0 { return seg_len_approx(wps, seg0, t0, t1) }
+    let total = seg_len_approx(wps, seg0, t0, 1.0)
+    let i: u64 = seg0 + 1u64
+    while i < seg1 {
+        total += seg_len_approx(wps, i, 0.0, 1.0)
+        i += 1u64
+    }
+    total + seg_len_approx(wps, seg1, 0.0, t1)
+}
+
+/// Pose at a given forward distance from `(seg, t)` along the track.
+pub fn point_ahead(wps: [P], seg0: u64, t0: f32, dist: f32) -> Pose {
+    let n = wps.len()
+    if n < 2u64 { return Pose { x: wps[0u64].x, y: wps[0u64].y, fx: 0.0, fy: -1.0 } }
+    let seg = seg0
+    let cur_t = t0
+    let rem = dist
+    let guard: u64 = 0u64
+    while guard < 200u64 && seg + 1u64 < n && rem > 0.0001 {
+        let avail = seg_len_approx(wps, seg, cur_t, 1.0)
+        if avail > 0.0001 && rem <= avail {
+            let lo = cur_t
+            let hi = 1.0
+            let it: u64 = 0u64
+            while it < 10u64 {
+                let mid = (lo + hi) * 0.5
+                let d = seg_len_approx(wps, seg, cur_t, mid)
+                if d < rem { lo = mid } else { hi = mid }
+                it += 1u64
+            }
+            let tt = (lo + hi) * 0.5
+            let p = seg_point(wps, seg, tt)
+            let dir = seg_forward(wps, seg, tt)
+            return Pose { x: p.x, y: p.y, fx: dir.x, fy: dir.y }
+        }
+        if avail > 0.0001 { rem -= avail }
+        seg += 1u64
+        cur_t = 0.0
+        guard += 1u64
+    }
+    if seg + 1u64 < n {
+        let p = seg_point(wps, seg, cur_t)
+        let dir = seg_forward(wps, seg, cur_t)
+        return Pose { x: p.x, y: p.y, fx: dir.x, fy: dir.y }
+    }
+    let last = wps[n - 1u64]
+    let d = dir_at(wps, n - 1u64)
+    Pose { x: last.x, y: last.y, fx: d.x, fy: d.y }
+}
+
+/// Keep waypoints covering the visible track ahead and behind the arrow.
+pub fn ensure_track(mut s: State) {
+    if s.waypoints.len() < 4u64 {
+        s.waypoints.clear()
+        s.waypoints.push(pt(0.0, s.car_y + SPACING * 2.0))
+        s.waypoints.push(pt(0.0, s.car_y + SPACING))
+        s.waypoints.push(pt(0.0, s.car_y))
+        s.waypoints.push(pt(0.0, s.car_y - SPACING))
+        s.car_seg = 2u64
+        s.car_t = 0.0
+    }
+    let guard: u64 = 0u64
+    while guard < 200u64 && length_ahead(s.waypoints, s.car_seg, s.car_t) < AHEAD_SPAN {
+        let n = s.waypoints.len()
+        let last = s.waypoints[n - 1u64]
+        let d = dir_at(s.waypoints, n - 1u64)
+        s.waypoints.push(pt(last.x + d.x * SPACING, last.y + d.y * SPACING))
+        guard += 1u64
+    }
+    let pruned: u64 = 0u64
+    while pruned < 200u64 && s.waypoints.len() > 8u64 && s.car_seg > 0u64 &&
+        length_behind(s.waypoints, s.car_seg, s.car_t) > BEHIND_SPAN &&
+        (!s.dragging || s.edit_index > 1u64) {
+        s.waypoints.drop_front(1u64)
+        s.car_seg -= 1u64
+        if s.dragging && s.edit_index > 0u64 { s.edit_index -= 1u64 }
+        pruned += 1u64
+    }
+}
+
+/// Move the arrow forward at constant speed along the spline.
+pub fn advance(mut s: State, dt: f32) {
+    ensure_track(mut s)
+    ensure_obstacles(mut s)
+    let d = std.f32.clamp(dt, 0.0, 0.05)
+    if d <= 0.0 { return }
+    let moved = SPEED * d
+    let remaining = moved
+    let guard: u64 = 0u64
+    while remaining > 0.0001 && guard < 16u64 && s.car_seg + 1u64 < s.waypoints.len() {
+        let dv = seg_deriv(s.waypoints, s.car_seg, s.car_t)
+        let sp = std.f32.hypot(dv.x, dv.y)
+        if sp < 0.0001 {
+            s.car_seg += 1u64
+            s.car_t = 0.0
+        } else {
+            let dtp = remaining / sp
+            if s.car_t + dtp < 1.0 {
+                s.car_t += dtp
+                remaining = 0.0
+            } else {
+                let rem_len = seg_len_approx(s.waypoints, s.car_seg, s.car_t, 1.0)
+                if remaining > rem_len { remaining -= rem_len } else { remaining = 0.0 }
+                s.car_seg += 1u64
+                s.car_t = 0.0
+            }
+        }
+        guard += 1u64
+    }
+    s.obstacle_spawn_dist -= moved
+    ensure_track(mut s)
+    let pos = seg_point(s.waypoints, s.car_seg, s.car_t)
+    s.car_x = pos.x
+    s.car_y = pos.y
+    update_camera(mut s, d)
+    check_hits(mut s)
+}
+
+/// Find the nearest point on the track ahead of the racer within the tap radius.
+pub fn find_hit(wps: [P], car_seg: u64, car_t: f32, wx: f32, wy: f32) -> (u64, f32, f32) {
+    let n = wps.len()
+    let best_seg = n
+    let best_t = 0.0
+    let best_d = TAP_RADIUS
+    let travelled: f32 = 0.0
+    let seg = car_seg
+    let guard: u64 = 0u64
+    while seg + 1u64 < n && guard < 60u64 {
+        let t0 = if seg == car_seg { car_t } else { 0.0 }
+        let p0 = seg_point(wps, seg, t0)
+        let prevx = p0.x
+        let prevy = p0.y
+        let k: u64 = 1u64
+        while k <= 40u64 {
+            let t = t0 + (1.0 - t0) * (k.to_f32() / 40.0)
+            let cur = seg_point(wps, seg, t)
+            travelled += std.f32.hypot(cur.x - prevx, cur.y - prevy)
+            prevx = cur.x
+            prevy = cur.y
+            if travelled >= MIN_AHEAD {
+                let dd = std.f32.hypot(cur.x - wx, cur.y - wy)
+                if dd <= best_d {
+                    best_d = dd
+                    best_seg = seg
+                    best_t = t
+                }
+            }
+            k += 1u64
+        }
+        seg += 1u64
+        guard += 1u64
+    }
+    (best_seg, best_t, best_d)
+}
+
+/// Grab the line ahead. The bend starts at the racer and sweeps to the touch point.
+pub fn begin_drag(mut s: State, wx: f32, wy: f32) -> bool {
+    if s.dragging { return false }
+    ensure_track(mut s)
+    let n = s.waypoints.len()
+    if n < 4u64 { return false }
+    let forward = seg_forward(s.waypoints, s.car_seg, s.car_t)
+    let fromx = wx - s.car_x
+    let fromy = wy - s.car_y
+    if fromx * forward.x + fromy * forward.y < MIN_AHEAD { return false }
+    let hit = find_hit(s.waypoints, s.car_seg, s.car_t, wx, wy)
+    let hit_seg = hit.0
+    let hit_t = hit.1
+    let hit_d = hit.2
+    if hit_seg >= n || hit_d > TAP_RADIUS { return false }
+    let hpos = seg_point(s.waypoints, hit_seg, hit_t)
+    let kept: Vec<P> = []
+    let ci = s.car_seg
+    if ci >= n { return false }
+    let i: u64 = 0u64
+    while i < ci {
+        kept.push(s.waypoints[i])
+        i += 1u64
+    }
+    if s.car_t > 0.0001 {
+        kept.push(s.waypoints[ci])
+    }
+    kept.push(with_dir(pt(s.car_x, s.car_y), forward.x, forward.y))
+    let anchor_index = kept.len() - 1u64
+    let primary_index = kept.len()
+    kept.push(pt(hpos.x, hpos.y))
+    let j: u64 = hit_seg + 1u64
+    while j < n {
+        kept.push(s.waypoints[j])
+        j += 1u64
+    }
+    s.waypoints = move kept
+    s.car_seg = anchor_index
+    s.car_t = 0.0
+    s.dragging = true
+    s.anchor = pt(hpos.x, hpos.y)
+    s.edit_index = primary_index
+    s.fingers.clear()
+    ensure_track(mut s)
+    true
+}
+
+/// Place the dragged knots, build a wide arc from the anchor, then run the
+/// track straight along the outgoing direction.
+pub fn sync_fingers(mut s: State) {
+    let m = s.fingers.len()
+    if m == 0u64 { return }
+    if s.edit_index == 0u64 || s.edit_index >= s.waypoints.len() { return }
+    let anchor_idx = s.edit_index - 1u64
+    let anchor = s.waypoints[anchor_idx]
+    let progress: f32 = if s.car_seg >= anchor_idx {
+        length_between(s.waypoints, anchor_idx, 0.0, s.car_seg, s.car_t)
+    } else {
+        0.0
+    }
+    let ad = dir_at(s.waypoints, anchor_idx)
+    let rx = -ad.y
+    let ry = ad.x
+    while s.waypoints.len() > s.edit_index {
+        let _ = remove_at(mut s.waypoints, s.edit_index)
+    }
+    let prev_forward = progress + MIN_AHEAD
+    let k: u64 = 0u64
+    while k < m {
+        let raw = s.fingers[k]
+        let relx = raw.x - anchor.x
+        let rely = raw.y - anchor.y
+        let along = relx * ad.x + rely * ad.y
+        let side = relx * rx + rely * ry
+        let min_f = if k == 0u64 { progress + MIN_AHEAD } else { prev_forward + MIN_GAP }
+        let base = if along > min_f { along } else { min_f }
+        let side_need = std.f32.abs(side) / MAX_BEND_SLOPE
+        let forward = if base > side_need { base } else { side_need }
+        let placed = pt(anchor.x + ad.x * forward + rx * side,
+            anchor.y + ad.y * forward + ry * side)
+        s.fingers[k] = placed
+        s.waypoints.push(placed)
+        prev_forward = forward
+        k += 1u64
+    }
+    let last_idx = s.edit_index + m - 1u64
+    let last_p = s.waypoints[last_idx]
+    if m == 1u64 {
+        let dx = last_p.x - anchor.x
+        let dy = last_p.y - anchor.y
+        let len = std.f32.hypot(dx, dy)
+        let mx = 2.0 * dx - ad.x * len
+        let my = 2.0 * dy - ad.y * len
+        if std.f32.hypot(mx, my) > 0.0001 {
+            s.waypoints[last_idx] = with_dir(last_p, mx, my)
+        }
+    } else {
+        let prev = s.waypoints[last_idx - 1u64]
+        let dx = last_p.x - prev.x
+        let dy = last_p.y - prev.y
+        if std.f32.hypot(dx, dy) > 0.0001 {
+            s.waypoints[last_idx] = with_dir(last_p, dx, dy)
+        }
+    }
+    let out = dir_at(s.waypoints, last_idx)
+    let knot = s.waypoints[last_idx]
+    let t: u64 = 1u64
+    while t <= TAIL_POINTS {
+        s.waypoints.push(pt(knot.x + out.x * SPACING * t.to_f32(),
+            knot.y + out.y * SPACING * t.to_f32()))
+        t += 1u64
+    }
+    let seg = anchor_idx
+    let rem = progress
+    let ct: f32 = 0.0
+    let remap_guard: u64 = 0u64
+    while rem > 0.0001 && remap_guard < 100u64 && seg + 1u64 < s.waypoints.len() {
+        let sl = seg_len_approx(s.waypoints, seg, 0.0, 1.0)
+        if sl > 0.0001 && rem <= sl {
+            let lo = 0.0
+            let hi = 1.0
+            let it: u64 = 0u64
+            while it < 10u64 {
+                let mid = (lo + hi) * 0.5
+                let d = seg_len_approx(s.waypoints, seg, 0.0, mid)
+                if d < rem { lo = mid } else { hi = mid }
+                it += 1u64
+            }
+            ct = (lo + hi) * 0.5
+            rem = 0.0
+        } else {
+            if rem > sl { rem -= sl } else { rem = 0.0 }
+            seg += 1u64
+            ct = 0.0
+        }
+        remap_guard += 1u64
+    }
+    s.car_seg = seg
+    s.car_t = std.f32.clamp(ct, 0.0, 1.0)
+    let cp = seg_point(s.waypoints, s.car_seg, s.car_t)
+    s.car_x = cp.x
+    s.car_y = cp.y
+    ensure_track(mut s)
+}
+
+/// Move one finger to the given world position. A slot with no finger yet adds that finger.
+pub fn drag_to(mut s: State, wx: f32, wy: f32, slot: FingerSlot) {
+    if !s.dragging { return }
+    let fx = if std.f32.is_finite(wx) { wx } else { 0.0 }
+    let fy = if std.f32.is_finite(wy) { wy } else { s.anchor.y }
+    let want: u64 = match slot {
+        .First => 0u64
+        .Second => 1u64
+        .Third => 2u64
+    }
+    let idx: u64 = if want > s.fingers.len() { s.fingers.len() } else { want }
+    if idx == s.fingers.len() {
+        let _ = add_finger(mut s, fx, fy)
+        return
+    }
+    s.fingers[idx] = pt(fx, fy)
+    sync_fingers(mut s)
+}
+
+/// Add another finger to the current spline, up to three fingers total.
+pub fn add_finger(mut s: State, wx: f32, wy: f32) -> bool {
+    if !s.dragging || s.fingers.len() >= MAX_FINGERS { return false }
+    let fx = if std.f32.is_finite(wx) { wx } else { 0.0 }
+    let fy = if std.f32.is_finite(wy) { wy } else { s.anchor.y }
+    s.fingers.push(pt(fx, fy))
+    sync_fingers(mut s)
+    true
+}
+
+pub fn end_drag(mut s: State) {
+    s.dragging = false
+    s.fingers.clear()
+    s.edit_index = 0u64
+}
+
+pub fn spawn_target(mut s: State) {
+    let f = seg_forward(s.waypoints, s.car_seg, s.car_t)
+    let rx = -f.y
+    let ry = f.x
+    let tries: u64 = 0u64
+    while tries < 8u64 {
+        let dist = TARGET_SPAWN_DIST_MIN + next_unit(mut s) * TARGET_SPAWN_DIST_SPAN
+        let side = if next_unit(mut s) < 0.5 { -1.0 } else { 1.0 }
+        let lateral = side * (TARGET_SPAWN_SIDE_MIN + next_unit(mut s) * TARGET_SPAWN_SIDE_SPAN)
+        let tx = s.car_x + f.x * dist + rx * lateral
+        let ty = s.car_y + f.y * dist + ry * lateral
+        if !near_obstacle(s.obstacles, tx, ty, TARGET_R + 24.0) {
+            s.target_x = tx
+            s.target_y = ty
+            return
+        }
+        tries += 1u64
+    }
+    let dist = TARGET_SPAWN_DIST_MIN + next_unit(mut s) * TARGET_SPAWN_DIST_SPAN
+    let side = if next_unit(mut s) < 0.5 { -1.0 } else { 1.0 }
+    let lateral = side * (TARGET_SPAWN_SIDE_MIN + next_unit(mut s) * TARGET_SPAWN_SIDE_SPAN)
+    s.target_x = s.car_x + f.x * dist + rx * lateral
+    s.target_y = s.car_y + f.y * dist + ry * lateral
+}
+
+pub fn spawn_obstacle_at(mut s: State, dist: f32) {
+    let pose = point_ahead(s.waypoints, s.car_seg, s.car_t, dist)
+    let rx = -pose.fy
+    let ry = pose.fx
+    let side = if next_unit(mut s) < 0.5 { -1.0 } else { 1.0 }
+    let offset = side * (OBSTACLE_OFFSET_MIN + next_unit(mut s) * (OBSTACLE_OFFSET_MAX - OBSTACLE_OFFSET_MIN))
+    let r = OBSTACLE_MIN_R + next_unit(mut s) * (OBSTACLE_MAX_R - OBSTACLE_MIN_R)
+    let ox = pose.x + rx * offset
+    let oy = pose.y + ry * offset
+    let need = TARGET_R + r + 28.0
+    let dx = ox - s.target_x
+    let dy = oy - s.target_y
+    if dx * dx + dy * dy < need * need {
+        let alt_x = pose.x - rx * offset
+        let alt_y = pose.y - ry * offset
+        let adx = alt_x - s.target_x
+        let ady = alt_y - s.target_y
+        if adx * adx + ady * ady >= need * need {
+            s.obstacles.push(Obstacle { x: alt_x, y: alt_y, r })
+        }
+        return
+    }
+    s.obstacles.push(Obstacle { x: ox, y: oy, r })
+}
+
+pub fn ensure_obstacles(mut s: State) {
+    let guard: u64 = 0u64
+    while s.obstacle_spawn_dist < OBSTACLE_AHEAD && guard < 40u64 {
+        spawn_obstacle_at(mut s, s.obstacle_spawn_dist)
+        let gap = 240.0 + next_unit(mut s) * 180.0
+        s.obstacle_spawn_dist += gap
+        guard += 1u64
+    }
+    let f = seg_forward(s.waypoints, s.car_seg, s.car_t)
+    let i: u64 = 0u64
+    while i < s.obstacles.len() {
+        let o = s.obstacles[i]
+        let dx = o.x - s.car_x
+        let dy = o.y - s.car_y
+        if std.f32.hypot(dx, dy) > BEHIND_SPAN && dx * f.x + dy * f.y < 0.0 {
+            let _ = remove_obstacle_at(mut s.obstacles, i)
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+pub fn crash(mut s: State) {
+    s.crashes += 1u64
+    s.target_hits = 0u64
+    reset_track(mut s)
+    spawn_target(mut s)
+    ensure_obstacles(mut s)
+}
+
+pub fn check_hits(mut s: State) {
+    let dx = s.car_x - s.target_x
+    let dy = s.car_y - s.target_y
+    if dx * dx + dy * dy <= TARGET_R * TARGET_R {
+        s.target_hits += 1u64
+        spawn_target(mut s)
+    }
+    let i: u64 = 0u64
+    while i < s.obstacles.len() {
+        let o = s.obstacles[i]
+        let ox = s.car_x - o.x
+        let oy = s.car_y - o.y
+        let rr = o.r + CAR_RADIUS
+        if ox * ox + oy * oy <= rr * rr {
+            crash(mut s)
+            return
+        }
+        i += 1u64
+    }
+}
+
+/// World point projected onto the screen before camera rotation.
+pub fn screen_pt(p: P, car_x: f32, car_y: f32, vw: f32, vh: f32) -> ui.canvas.Pt {
+    ui.canvas.Pt.new(p.x - car_x + vw * 0.5, p.y - car_y + vh * CAR_SCREEN)
+}
+
+/// World point projected onto the camera-rotated canvas.
+pub fn view_pt(p: P, car_x: f32, car_y: f32, vw: f32, vh: f32, cam: f32) -> ui.canvas.Pt {
+    let raw = screen_pt(p, car_x, car_y, vw, vh)
+    if cam == 0.0 { return raw }
+    let cx = vw * 0.5
+    let cy = vh * CAR_SCREEN
+    let dx = raw.x - cx
+    let dy = raw.y - cy
+    let cs = std.f32.cos(cam)
+    let sn = std.f32.sin(cam)
+    ui.canvas.Pt.new(cx + dx * cs + dy * sn, cy - dx * sn + dy * cs)
+}
+
+/// Canvas point under the pointer, mapped back through the camera rotation into world space.
+pub fn world_pt(sx: f32, sy: f32, car_x: f32, car_y: f32, vw: f32, vh: f32, cam: f32) -> P {
+    let dx = sx - vw * 0.5
+    let dy = sy - vh * CAR_SCREEN
+    let cs = std.f32.cos(cam)
+    let sn = std.f32.sin(cam)
+    pt(car_x + dx * cs - dy * sn, car_y + dx * sn + dy * cs)
+}
+
+pub fn arrow_pt(center: ui.canvas.Pt, fx: f32, fy: f32, rx: f32, ry: f32, fwd: f32, side: f32) -> ui.canvas.Pt {
+    ui.canvas.Pt.new(center.x + fx * fwd + rx * side, center.y + fy * fwd + ry * side)
+}
+
+pub fn respond(dragging: bool, car_x: f32, car_y: f32, vw: f32, vh: f32, move e: ui.InputEvent) -> ui.Reply<Msg> {
+    respond_cam(dragging, car_x, car_y, vw, vh, 0.0, move e)
+}
+
+pub fn respond_cam(dragging: bool, car_x: f32, car_y: f32, vw: f32, vh: f32, cam: f32, move e: ui.InputEvent) -> ui.Reply<Msg> {
+    let w = world_pt(e.x, e.y, car_x, car_y, vw, vh, cam)
+    let wx = w.x
+    let wy = w.y
+    let shift = e.mods.shift
+    let opt = e.mods.opt
+    let kind = move e.kind
+    match kind {
+        .Down { button, .. } => {
+            if button == ui.Button.Left {
+                .Send(.Down { x: wx, y: wy })
+            } else {
+                .Pass
+            }
+        }
+        .Move => .Send(.Move { x: wx, y: wy, shift, opt }),
+        .Up { button } => {
+            if button == ui.Button.Left && dragging {
+                .Send(.Up { x: wx, y: wy })
+            } else {
+                .Pass
+            }
+        }
+        .Cancel => if dragging { .Send(.Cancel) } else { .Pass },
+        _ => .Pass,
+    }
+}
+
+pub fn apply(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .Tick => {
+            let now = std.perf.now_ns()
+            let dt: f32 = if s.last_ns == 0u64 || now <= s.last_ns {
+                1.0 / 60.0
+            } else {
+                std.f32.min((now - s.last_ns).to_f32() / 1000000000.0, 0.05)
+            }
+            s.last_ns = now
+            if s.running { advance(mut s, dt) }
+            if s.running { cmds.after(std.time.millis(16), .Tick) }
+        }
+        .Move { x, y, shift, opt } => {
+            if !s.running {
+                s.running = true
+                s.last_ns = std.perf.now_ns()
+                cmds.after(std.time.millis(16), .Tick)
+            }
+            if s.dragging {
+                let slot: FingerSlot = if opt { .Third } else if shift { .Second } else { .First }
+                drag_to(mut s, x, y, slot)
+            }
+        }
+        .Down { x, y } => {
+            if !s.running {
+                s.running = true
+                s.last_ns = std.perf.now_ns()
+                cmds.after(std.time.millis(16), .Tick)
+            }
+            if !s.dragging {
+                let _ = begin_drag(mut s, x, y)
+            }
+        }
+        .Up { x, y } => {
+            if s.dragging {
+                drag_to(mut s, x, y, .First)
+                end_drag(mut s)
+            }
+        }
+        .Cancel => {
+            if s.dragging { end_drag(mut s) }
+        }
+    }
+}
+
+/// Translate a drag on the track canvas (used on touch platforms) into a game message.
+pub fn drag_msg(e: ui.DragEvent, car_x: f32, car_y: f32, vw: f32, vh: f32) -> Option<Msg> {
+    drag_msg_cam(e, car_x, car_y, vw, vh, 0.0)
+}
+
+pub fn drag_msg_cam(e: ui.DragEvent, car_x: f32, car_y: f32, vw: f32, vh: f32, cam: f32) -> Option<Msg> {
+    let lx = e.x - e.rect.x
+    let ly = e.y - e.rect.y
+    let w = world_pt(lx, ly, car_x, car_y, vw, vh, cam)
+    let wx = w.x
+    let wy = w.y
+    match e.kind {
+        .Start => .Some(.Down { x: wx, y: wy }),
+        .Move => .Some(.Move { x: wx, y: wy, shift: false, opt: false }),
+        .End => .Some(.Up { x: wx, y: wy }),
+        .Cancel => .Some(.Cancel),
+    }
+}
+
+pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    apply(mut s, move msg, mut cmds)
+    move cmds
+}
+
+/// The same game exposed as a `ui.App` so `ui.android.Surface` can drive it on a phone.
+pub struct RacerApp {
+    pub state: State
+}
+
+impl ui.App<Msg> for RacerApp {
+    fn draw(s: RacerApp, mut v: ui.View<Msg>) {
+        draw(s.state, mut v)
+    }
+
+    fn on(mut s: RacerApp, msg: Msg, mut cmds: ui.Cmds<Msg>) {
+        apply(mut s.state, msg, mut cmds)
+    }
+}
+
+pub fn paint(s: State, view_w: f32, view_h: f32, mut c: ui.canvas.Ctx) {
+    let cam = s.cam_angle
+
+    // A fixed world grid gives a sense of speed and shows the camera turning.
+    let grid = ui.canvas.StrokeStyle { width: 1.0, ink: ui.Color.srgb(26u8, 38u8, 66u8, 1.0) }
+    let horizon = view_w + view_h
+    let gi: i64 = ((s.car_y - horizon) / GRID_SPACING).to_i64() - 1i64
+    let gi_end = ((s.car_y + horizon) / GRID_SPACING).to_i64() + 2i64
+    while gi < gi_end {
+        let wy = gi.to_f32() * GRID_SPACING
+        let a = view_pt(pt(s.car_x - horizon, wy), s.car_x, s.car_y, view_w, view_h, cam)
+        let b = view_pt(pt(s.car_x + horizon, wy), s.car_x, s.car_y, view_w, view_h, cam)
+        c.line(a, b, grid)
+        gi += 1i64
+    }
+    let gx0: i64 = ((s.car_x - horizon) / GRID_SPACING).to_i64() - 1i64
+    let gx_end: i64 = ((s.car_x + horizon) / GRID_SPACING).to_i64() + 2i64
+    let gx = gx0
+    while gx < gx_end {
+        let wx = gx.to_f32() * GRID_SPACING
+        let a = view_pt(pt(wx, s.car_y - horizon), s.car_x, s.car_y, view_w, view_h, cam)
+        let b = view_pt(pt(wx, s.car_y + horizon), s.car_x, s.car_y, view_w, view_h, cam)
+        c.line(a, b, grid)
+        gx += 1i64
+    }
+
+    // The track spline, one cubic Bezier per waypoint segment.
+    let glow = ui.canvas.StrokeStyle {
+        width: 16.0, ink: ui.Color.srgb(56u8, 189u8, 248u8, 0.14), caps: ui.CAP_ROUND,
+    }
+    let core = ui.canvas.StrokeStyle {
+        width: 8.0, ink: ui.Color.srgb(125u8, 235u8, 255u8, 1.0), caps: ui.CAP_ROUND,
+    }
+    let n = s.waypoints.len()
+    let i: u64 = 0u64
+    while i + 1u64 < n {
+        let (p0, c1, c2, p1) = seg_bezier(s.waypoints, i)
+        let q0 = view_pt(p0, s.car_x, s.car_y, view_w, view_h, cam)
+        let q1 = view_pt(c1, s.car_x, s.car_y, view_w, view_h, cam)
+        let q2 = view_pt(c2, s.car_x, s.car_y, view_w, view_h, cam)
+        let q3 = view_pt(p1, s.car_x, s.car_y, view_w, view_h, cam)
+        c.cubic_bezier(q0, q1, q2, q3, glow)
+        c.cubic_bezier(q0, q1, q2, q3, core)
+        i += 1u64
+    }
+
+    // Target glow, or a subtle edge arc when the target is off screen.
+    let tp = view_pt(pt(s.target_x, s.target_y), s.car_x, s.car_y, view_w, view_h, cam)
+    let target_visible = tp.x >= -TARGET_R && tp.x <= view_w + TARGET_R &&
+        tp.y >= -TARGET_R && tp.y <= view_h + TARGET_R
+    if target_visible {
+        let target_glow = ui.canvas.StrokeStyle {
+            width: 26.0, ink: ui.Color.srgb(255u8, 214u8, 90u8, 0.12), caps: ui.CAP_ROUND,
+        }
+        let target_mid = ui.canvas.StrokeStyle {
+            width: 12.0, ink: ui.Color.srgb(255u8, 214u8, 90u8, 0.30), caps: ui.CAP_ROUND,
+        }
+        let target_ring = ui.canvas.StrokeStyle {
+            width: 5.0, ink: ui.Color.srgb(255u8, 232u8, 132u8, 0.96), caps: ui.CAP_ROUND,
+        }
+        c.arc(tp, TARGET_R, 0.0, TAU, target_glow)
+        c.arc(tp, TARGET_R, 0.0, TAU, target_mid)
+        c.arc(tp, TARGET_R, 0.0, TAU, target_ring)
+    } else {
+        let ax = view_w * 0.5
+        let ay = view_h * CAR_SCREEN
+        let tdx = tp.x - ax
+        let tdy = tp.y - ay
+        let kx = if tdx > 0.0 {
+            (view_w - TARGET_EDGE_MARGIN - ax) / tdx
+        } else if tdx < 0.0 {
+            (TARGET_EDGE_MARGIN - ax) / tdx
+        } else { 1000000.0 }
+        let ky = if tdy > 0.0 {
+            (view_h - TARGET_EDGE_MARGIN - ay) / tdy
+        } else if tdy < 0.0 {
+            (TARGET_EDGE_MARGIN - ay) / tdy
+        } else { 1000000.0 }
+        let t = std.f32.min(1.0, std.f32.min(kx, ky))
+        let mx = ax + tdx * t
+        let my = ay + tdy * t
+        let edge_dist = std.f32.hypot(tp.x - mx, tp.y - my)
+        let full_at = TARGET_R + TARGET_EDGE_MARGIN
+        let near = std.f32.clamp(1.0 - std.f32.max(0.0, edge_dist - full_at) / TARGET_ARC_RANGE, 0.0, 1.0)
+        let ease = near * near * (3.0 - 2.0 * near)
+        let arc_r = 9.0 + (TARGET_R - 9.0) * ease
+        let sweep = 0.55 + (TAU - 0.55) * ease * ease
+        let arc_w = 1.6 + 2.2 * ease
+        let arc_a = 0.20 + 0.55 * ease
+        let arc_st = ui.canvas.StrokeStyle {
+            width: arc_w, ink: ui.Color.srgb(255u8, 214u8, 90u8, arc_a), caps: ui.CAP_ROUND,
+        }
+        let a0 = -std.f32.PI * 0.5 - sweep * 0.5
+        c.arc(ui.canvas.Pt.new(mx, my), arc_r, a0, a0 + sweep, arc_st)
+    }
+
+    // Obstacles stay fixed in the world and are avoided by steering the spline.
+    let obs_halo = ui.canvas.StrokeStyle {
+        width: 14.0, ink: ui.Color.srgb(255u8, 70u8, 80u8, 0.12), caps: ui.CAP_ROUND,
+    }
+    let obs_ring = ui.canvas.StrokeStyle {
+        width: 4.0, ink: ui.Color.srgb(255u8, 96u8, 102u8, 0.95), caps: ui.CAP_ROUND,
+    }
+    let obs_cross = ui.canvas.StrokeStyle {
+        width: 3.0, ink: ui.Color.srgb(255u8, 160u8, 140u8, 0.72), caps: ui.CAP_ROUND,
+    }
+    for j in 0..s.obstacles.len() {
+        let o = s.obstacles[j]
+        let op = view_pt(pt(o.x, o.y), s.car_x, s.car_y, view_w, view_h, cam)
+        if op.x >= -60.0 && op.x <= view_w + 60.0 && op.y >= -60.0 && op.y <= view_h + 60.0 {
+            c.arc(op, o.r, 0.0, TAU, obs_halo)
+            c.arc(op, o.r, 0.0, TAU, obs_ring)
+            let d = o.r * 0.42
+            c.line(ui.canvas.Pt.new(op.x - d, op.y - d), ui.canvas.Pt.new(op.x + d, op.y + d), obs_cross)
+            c.line(ui.canvas.Pt.new(op.x + d, op.y - d), ui.canvas.Pt.new(op.x - d, op.y + d), obs_cross)
+        }
+    }
+
+    // Grab handles while the player shapes the line.
+    if s.dragging {
+        let ring = ui.canvas.StrokeStyle {
+            width: 2.5, ink: ui.Color.srgb(255u8, 197u8, 66u8, 1.0), caps: ui.CAP_ROUND,
+        }
+        let dot = ui.canvas.StrokeStyle {
+            width: 4.0, ink: ui.Color.srgb(255u8, 197u8, 66u8, 1.0), caps: ui.CAP_ROUND,
+        }
+        if s.fingers.len() == 0u64 {
+            let a = view_pt(s.anchor, s.car_x, s.car_y, view_w, view_h, cam)
+            c.arc(a, 9.0, 0.0, TAU, ring)
+        }
+        for j in 0..s.fingers.len() {
+            let f = view_pt(s.fingers[j], s.car_x, s.car_y, view_w, view_h, cam)
+            c.arc(f, 14.0, 0.0, TAU, ring)
+            c.arc(f, 3.0, 0.0, TAU, dot)
+        }
+    }
+
+    // The arrow, turned along the spline relative to the camera.
+    let rel = heading_at(s.waypoints, s.car_seg, s.car_t) - cam
+    let fx = std.f32.sin(rel)
+    let fy = -std.f32.cos(rel)
+    let rx = std.f32.cos(rel)
+    let ry = std.f32.sin(rel)
+    let center = ui.canvas.Pt.new(view_w * 0.5, view_h * CAR_SCREEN)
+    let tip = arrow_pt(center, fx, fy, rx, ry, 25.0, 0.0)
+    let left = arrow_pt(center, fx, fy, rx, ry, -15.0, -14.0)
+    let right = arrow_pt(center, fx, fy, rx, ry, -15.0, 14.0)
+    let notch = arrow_pt(center, fx, fy, rx, ry, -7.0, 0.0)
+    let main_ink = ui.Color.srgb(255u8, 112u8, 45u8, 1.0)
+    let light_ink = ui.Color.srgb(255u8, 176u8, 88u8, 1.0)
+    c.tri_solid(tip, left, notch, light_ink, 0u32)
+    c.tri_solid(tip, notch, right, main_ink, 0u32)
+    let edge = ui.canvas.StrokeStyle {
+        width: 2.0, ink: ui.Color.srgb(255u8, 236u8, 214u8, 0.92), caps: ui.CAP_ROUND,
+    }
+    c.line(tip, left, edge)
+    c.line(left, notch, edge)
+    c.line(notch, right, edge)
+    c.line(right, tip, edge)
+}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let vp = v.vp()
+    let bg = v.style(ui.Style { bg: .Some(ui.Color.srgb(8u8, 12u8, 26u8, 1.0)) })
+    let dragging = s.dragging
+    let touch = s.touch
+    let car_x = s.car_x
+    let car_y = s.car_y
+    let cam = s.cam_angle
+    let vw = vp.w
+    let vh = vp.h
+    v.col("root", ui.Box { w: .Fill, h: .Fill, style: bg }) { mut v =>
+        v.canvas("track", ui.Size { w: vw, h: vh }) { mut c, _t =>
+            paint(s, vw, vh, mut c)
+        }
+        if touch {
+            v.on_drag { e => drag_msg_cam(e, car_x, car_y, vw, vh, cam) }
+        } else {
+            v.on_input { move e => respond_cam(dragging, car_x, car_y, vw, vh, cam, move e) }
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost } {
+        ui.run("Racer", WINDOW_W, WINDOW_H, new_state(), draw, on)
+    }
+}
