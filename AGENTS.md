@@ -8,7 +8,7 @@ This file is the working agreement for every session in this repository. Read `R
 - Keep documentation current. When behavior, controls, layout, commands, or the build process changes, update `README.md` and this file so they describe the current state.
 - Do not turn the main docs into a change log. Describe how things work now, delete stale details, and keep the prose short and tidy.
 - Do not skip verification. Run `blood test`, `blood check`, `blood lint`, and `blood build racer.main -o racer` before finishing.
-- When a task is done and verified, commit the related changes and push to `origin`.
+- Do each task in its own git worktree and branch off `main` so multiple tasks can run in parallel. When a task is done and verified, commit on that branch, merge the branch back into `main`, rebuild the web app from the merged `main` checkout with `web/build_web.sh`, then push `main` to `origin`. No need to push the built web app (`web/dist` is ignored and served locally).
 
 ## Workflow
 
